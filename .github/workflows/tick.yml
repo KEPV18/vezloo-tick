@@ -1,0 +1,96 @@
+# Keep this repository PUBLIC.
+# Public repositories get unlimited GitHub-hosted Actions minutes; private ones
+# bill per minute, rounded up, and 144 runs a day would cost about $18 a month.
+#
+# Two secrets/variables to set on the repository:
+#   secret   TRACKER_ADMIN_TOKEN   the tracker's ADMIN_TOKEN (never printed anywhere)
+#   variable TRACKER_BASE_URL      https://<host>   (no trailing slash)
+name: tracker-maintenance-tick
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # the tick. GitHub's minimum is 5 minutes and it is best-effort anyway.
+    - cron: "17 3 * * *"     # once a day: one commit, so GitHub does not disable this after 60 quiet days
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maintenance-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    if: github.event.schedule != '17 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: maintenance tick
+        env:
+          ADMIN_TOKEN: ${{ secrets.TRACKER_ADMIN_TOKEN }}
+          BASE_URL: ${{ vars.TRACKER_BASE_URL }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -m 60 -o tick.json -w '%{http_code}' \
+            -X POST "$BASE_URL/api/admin/maintenance-tick" \
+            -H "X-Admin-Token: $ADMIN_TOKEN" \
+            -H 'Content-Type: application/json' -d '{}')
+          echo "HTTP $code"
+          head -c 4000 tick.json; echo
+          if [ "$code" != "200" ]; then
+            echo "::error::tick returned $code - the orphan sweep, the monthly credit and the wipe guard did NOT run"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open('tick.json'))
+          # Each job reports {"error": "..."} when it failed; anything else is a result.
+          bad = [k for k, v in d.items() if isinstance(v, dict) and v.get('error')]
+          if bad:
+              print("::error::jobs failed: " + ", ".join(bad))
+              sys.exit(1)
+          wg = d.get('wipe_guard') or {}
+          if isinstance(wg, dict) and wg.get('fired'):
+              print("::warning::the guard fired %s event(s): %s" % (wg.get('fired'), wg.get('event_ids')))
+          print("all jobs ok")
+          PY
+
+  keepalive:
+    if: github.event.schedule == '17 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - name: one tick, and a line in the repository about it
+        env:
+          ADMIN_TOKEN: ${{ secrets.TRACKER_ADMIN_TOKEN }}
+          BASE_URL: ${{ vars.TRACKER_BASE_URL }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -m 60 -o tick.json -w '%{http_code}' \
+            -X POST "$BASE_URL/api/admin/maintenance-tick" \
+            -H "X-Admin-Token: $ADMIN_TOKEN" -d '{}' || true)
+          python3 - "$code" <<'PY'
+          import json, sys, datetime, pathlib
+          code = sys.argv[1]
+          jobs = {}
+          try:
+              d = json.load(open('tick.json'))
+              jobs = {k: ('error' if isinstance(v, dict) and v.get('error') else 'ok') for k, v in d.items()}
+          except Exception:
+              pass
+          rec = {
+              "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
+              "tick_http": code,
+              "jobs": jobs,
+              "note": "daily keepalive: this commit is also what stops GitHub disabling the schedule after 60 quiet days",
+          }
+          pathlib.Path('keepalive.json').write_text(json.dumps(rec, indent=1) + "\n")
+          print(json.dumps(rec))
+          PY
+          git config user.name "tick-keepalive"
+          git config user.email "tick-keepalive@users.noreply.github.com"
+          git add keepalive.json
+          git commit -m "keepalive $(date -u +%F)" || { echo "nothing to commit"; exit 0; }
+          git push
