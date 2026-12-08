@@ -37,7 +37,6 @@ jobs:
             -H "X-Admin-Token: $ADMIN_TOKEN" \
             -H 'Content-Type: application/json' -d '{}')
           echo "HTTP $code"
-          head -c 4000 tick.json; echo
           if [ "$code" != "200" ]; then
             echo "::error::tick returned $code - the orphan sweep, the monthly credit and the wipe guard did NOT run"
             exit 1
@@ -52,7 +51,7 @@ jobs:
               sys.exit(1)
           wg = d.get('wipe_guard') or {}
           if isinstance(wg, dict) and wg.get('fired'):
-              print("::warning::the guard fired %s event(s): %s" % (wg.get('fired'), wg.get('event_ids')))
+              print("::warning::the wipe guard fired")
           print("all jobs ok")
           PY
 
